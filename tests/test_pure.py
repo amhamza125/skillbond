@@ -1,14 +1,14 @@
-"""Offline pure tests for SkillBond v1 (stubbed GenVM). Run: python3 test_pure.py
+"""Offline pure tests for SkillBond (stubbed GenVM). Run: python3 test_pure.py
 
-t01..t57 mirror the 57 numbered tests in SPEC.md (frozen 2026-11-20) — the
-spec is the numbering authority. Conservation
+t01..t57 mirror the original numbered scenarios; t58..t63 cover judgment
+recovery, bounded stall settlement and per-emission withdrawal safety. Conservation
 (balance - (lockw + bondw + poolw + tcw + tpw) == expected excess) is asserted
 after every scenario; the harness lands an emission at claim time (balance
 drops), and a stranded / in-flight emission is modelled by adding the amount
 back (funds never left).
 """
 import sys, json, calendar, inspect
-sys.path.insert(0, "/home/hatch/workspace/skillbond/tests")
+sys.path.insert(0, "/home/hatch/workspace/steward-fix-dec4/skillbond/tests")
 import harness
 from harness import (fresh, call, expect_err, conserve, accounted, sha,
                      UserError, A, P, Q, TREASURY, OUT, DAY)
@@ -74,6 +74,21 @@ def pend(c, addr):
 
 def ov(c):
     return json.loads(c.get_overview())
+
+def claim_id(c, addr):
+    return int(json.loads(call(c, addr, c.claim_payout))["id"])
+
+def emissions(c, addr):
+    return json.loads(c.list_emissions(addr))
+
+def latest_emission(c, addr, state=None):
+    rows = [r for r in emissions(c, addr) if state is None or r["state"] == state]
+    return rows[-1] if rows else None
+
+def confirm_latest(c, addr):
+    rec = latest_emission(c, addr, "EMITTED")
+    assert rec is not None, f"no EMITTED emission for {addr}"
+    return call(c, addr, c.confirm_withdrawal, int(rec["id"]))
 
 def abond_of(stake):
     return max(APPEAL_FLOOR, stake // 100)
@@ -220,6 +235,11 @@ def t08_filing_window_and_state():
     harness.set_time(T0)
     c = fresh()
     bid = mk(c)
+    harness.set_time(T0 + MIN_TERM + FILE_WINDOW)       # exact file_deadline: still open
+    file_ok(c, bid)
+    harness.set_time(T0)
+    c = fresh()
+    bid = mk(c)
     harness.set_time(T0 + MIN_TERM + FILE_WINDOW + 1)   # past file_deadline, still OPEN
     expect_err(c, PROMISER, c.file_evidence, bid, evjson([(EV_URL, sha(EV_BYTES))]), "n", code="FILING_CLOSED")
     harness.set_time(T0)
@@ -272,7 +292,7 @@ def t10_hash_mismatch_failure():
     assert "EVIDENCE_UNAVAILABLE" in r, r
     d = bond(c, bid)
     assert d["cur_fails"] == "1" and d["first_fail_at"] == str(T0 + MIN_TERM)
-    assert d["st"] == "OPEN" and d["verdict"] == "" and int(c.lockw) == S
+    assert d["st"] == "AWAITING_JUDGMENT" and d["verdict"] == "" and int(c.lockw) == S
     conserve(c)
 
 # -------------------------------------------------------------- spec test 11
@@ -289,7 +309,7 @@ def t11_two_failures_anchor():
     assert "EVIDENCE_UNAVAILABLE" in r, r
     d = bond(c, bid)
     assert d["cur_fails"] == "2" and d["first_fail_at"] == str(T0 + MIN_TERM)
-    assert d["st"] == "OPEN" and int(c.lockw) == S
+    assert d["st"] == "AWAITING_JUDGMENT" and int(c.lockw) == S
     conserve(c)
 
 # -------------------------------------------------------------- spec test 12
@@ -300,10 +320,15 @@ def t12_jury_malformed():
     file_ok(c, bid)
     harness.set_time(T0 + MIN_TERM)
     harness.PROMPT_FN = raw_stub({"verdict": "MAYBE", "reason_code": "PROMISE_PROVEN"})
-    expect_err(c, PROMISER, c.assess_bond, bid, code="JURY_MALFORMED")
+    r = call(c, PROMISER, c.assess_bond, bid)
+    assert "JURY_MALFORMED" in r and bond(c, bid)["jury_fails"] == "1", r
     harness.PROMPT_FN = raw_stub({"verdict": "MET", "reason_code": "WHATEVER"})
-    expect_err(c, PROMISER, c.assess_bond, bid, code="JURY_MALFORMED")
-    assert bond(c, bid)["verdict"] == "" and bond(c, bid)["st"] == "OPEN"
+    r = call(c, PROMISER, c.assess_bond, bid)
+    assert "JURY_MALFORMED" in r and bond(c, bid)["jury_fails"] == "2", r
+    d = bond(c, bid)
+    assert d["verdict"] == "" and d["st"] == "AWAITING_JUDGMENT"
+    assert d["first_jury_fail_at"] == str(T0 + MIN_TERM) and d["last_jury_fail_at"] == str(T0 + MIN_TERM)
+    assert int(c.lockw) == S and pot(c, PROMISER) == 0
     conserve(c)
 
 # -------------------------------------------------------------- spec test 13
@@ -543,14 +568,14 @@ def t26_claim_confirm_basics():
     harness.set_time(T0)
     c = fresh()
     expect_err(c, PROMISER, c.claim_payout, code="NOTHING_CLAIMABLE")
-    expect_err(c, PROMISER, c.confirm_withdrawal, code="NO_PENDING")
+    expect_err(c, PROMISER, c.confirm_withdrawal, 999, code="EMISSION_NOT_FOUND")
     bid = mk(c)
     to_met(c, bid)
     call(c, PROMISER, c.claim_payout)
     assert harness.TRANSFERS[-1] == (PROMISER, S)
     expect_err(c, PROMISER, c.claim_payout, code="NOTHING_CLAIMABLE")                # double claim
-    call(c, PROMISER, c.confirm_withdrawal)
-    assert pend(c, PROMISER) == {"amt": "0", "since": "0"} and int(c.tpw) == 0
+    confirm_latest(c, PROMISER)
+    assert pend(c, PROMISER) == {"amt": "0", "count": "0", "since": "0"} and int(c.tpw) == 0
     conserve(c)
 
 # -------------------------------------------------------------- spec test 27
@@ -563,28 +588,32 @@ def t27_restore_race_attack():
     call(c, PROMISER, c.claim_payout)
     c.balance += S   # emission still in flight: balance has NOT dropped
     assert int(c.balance) == accounted(c)
-    expect_err(c, PROMISER, c.restore_pending, code="PENDING_TOO_YOUNG")
-    assert pend(c, PROMISER) == {"amt": str(S), "since": str(t_claim)}
+    expect_err(c, PROMISER, c.restore_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")
+    assert pend(c, PROMISER) == {"amt": str(S), "count": "1", "since": str(t_claim)}
     assert pot(c, PROMISER) == 0 and int(c.tpw) == S
     conserve(c)
 
 # -------------------------------------------------------------- spec test 28
-def t28_pending_exists():
+def t28_per_emission_queue():
     harness.set_time(T0)
     c = fresh()
     bid1 = mk(c)
     to_met(c, bid1)
     t_claim = harness.now_unix()
-    call(c, PROMISER, c.claim_payout)                                                # pending opens
+    first_id = claim_id(c, PROMISER)                                                 # pending opens
     bid2 = mk(c)
     to_met(c, bid2)                                                                  # pot credited again
     assert pot(c, PROMISER) == S
-    expect_err(c, PROMISER, c.claim_payout, code="PENDING_EXISTS")
-    assert pend(c, PROMISER) == {"amt": str(S), "since": str(t_claim)}
-    call(c, PROMISER, c.confirm_withdrawal)
-    call(c, PROMISER, c.claim_payout)                                                # accumulated pot claims fine
-    assert harness.TRANSFERS[-1] == (PROMISER, S)
-    call(c, PROMISER, c.confirm_withdrawal)
+    second_id = claim_id(c, PROMISER)                                                # queue: old pending does not block
+    assert second_id == first_id + 1
+    assert pend(c, PROMISER) == {"amt": str(2 * S), "count": "2", "since": str(t_claim)}
+    assert int(c.tpw) == 2 * S
+    call(c, PROMISER, c.confirm_withdrawal, first_id)                                # closes only first
+    assert pend(c, PROMISER)["amt"] == str(S) and pend(c, PROMISER)["count"] == "1"
+    assert json.loads(c.get_emission(first_id))["state"] == "CONFIRMED"
+    assert json.loads(c.get_emission(second_id))["state"] == "EMITTED"
+    expect_err(c, Q, c.confirm_withdrawal, second_id, code="NOT_PAYEE")
+    call(c, PROMISER, c.confirm_withdrawal, second_id)
     assert int(c.tcw) == 0 and int(c.tpw) == 0 and int(c.balance) == 0
     conserve(c)
 
@@ -598,10 +627,10 @@ def t29_stranded_restore():
     call(c, PROMISER, c.claim_payout)
     c.balance += S   # stranded emission: funds never left
     harness.set_time(t_claim + RESTORE_DELAY)
-    r = call(c, PROMISER, c.restore_pending)
-    assert "PENDING_RESTORED" in r, r
-    assert pot(c, PROMISER) == S and pend(c, PROMISER) == {"amt": "0", "since": "0"}
-    assert int(c.tpw) == 0 and int(c.tcw) == S
+    expect_err(c, PROMISER, c.restore_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")
+    assert pot(c, PROMISER) == 0 and pend(c, PROMISER) == {"amt": str(S), "count": "1", "since": str(t_claim)}
+    assert int(c.tpw) == S and int(c.tcw) == 0
+    assert latest_emission(c, PROMISER)["state"] == "EMITTED"
     conserve(c)
 
 # -------------------------------------------------------------- spec test 30
@@ -613,8 +642,8 @@ def t30_landed_restore_blocked():
     t_claim = harness.now_unix()
     call(c, PROMISER, c.claim_payout)                                                # harness lands the transfer
     harness.set_time(t_claim + RESTORE_DELAY)
-    expect_err(c, PROMISER, c.restore_pending, code="INSUFFICIENT_BACKING")
-    assert pend(c, PROMISER) == {"amt": str(S), "since": str(t_claim)}
+    expect_err(c, PROMISER, c.restore_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")
+    assert pend(c, PROMISER) == {"amt": str(S), "count": "1", "since": str(t_claim)}
     assert int(c.balance) - accounted(c) == -S                                       # landed-unconfirmed gap
     conserve(c, excess=-S)
 
@@ -626,18 +655,19 @@ def t31_two_payee_interleave():
     to_met(c, b1, PROMISER)
     b2 = mk(c, promiser=Q)
     to_met(c, b2, Q)
-    call(c, PROMISER, c.claim_payout)                                                # landed
+    call(c, PROMISER, c.claim_payout)                                                # A lands
     call(c, Q, c.claim_payout)
-    c.balance += S   # Q's emission stranded; P's landed
-    expect_err(c, PROMISER, c.restore_pending, code="PENDING_TOO_YOUNG")             # un-aged form
-    expect_err(c, Q, c.restore_pending, code="PENDING_TOO_YOUNG")
-    harness.set_time(harness.now_unix() + RESTORE_DELAY)
-    expect_err(c, PROMISER, c.restore_pending, code="INSUFFICIENT_BACKING")          # landed payee blocked
-    expect_err(c, Q, c.restore_pending, code="INSUFFICIENT_BACKING")                 # pool not fully backed
-    call(c, PROMISER, c.confirm_withdrawal)                                          # landed pending resolved
-    r = call(c, Q, c.restore_pending)                                                # restores resume
-    assert "PENDING_RESTORED" in r, r
-    assert pot(c, Q) == S and pend(c, Q) == {"amt": "0", "since": "0"}
+    c.balance += S   # B's emission stranded; A's landed (mixed success)
+    harness.set_time(harness.now_unix() + WRITEOFF_DELAY)
+    expect_err(c, ADMIN, c.write_off_pending, int(latest_emission(c, Q, "EMITTED")["id"]), code="NOT_PAYEE")                   # admin cannot erase B
+    expect_err(c, Q, c.write_off_pending, int(latest_emission(c, Q, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")
+    expect_err(c, PROMISER, c.restore_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")         # A cannot claim again
+    expect_err(c, Q, c.restore_pending, int(latest_emission(c, Q, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")
+    assert pend(c, Q)["amt"] == str(S) and pot(c, Q) == 0                           # B claim preserved
+    confirm_latest(c, PROMISER)                                          # closes only A
+    assert pend(c, PROMISER) == {"amt": "0", "count": "0", "since": "0"} and pend(c, Q)["amt"] == str(S)
+    expect_err(c, PROMISER, c.claim_payout, code="NOTHING_CLAIMABLE")
+    assert sum(a for (rcpt, a) in harness.TRANSFERS if rcpt == PROMISER) == S
     conserve(c)
 
 # -------------------------------------------------------------- spec test 32
@@ -647,10 +677,11 @@ def t32_write_off_gates():
     bid = mk(c)
     to_met(c, bid)
     call(c, PROMISER, c.claim_payout)                                                # landed, unconfirmed
-    expect_err(c, PROMISER, c.write_off_pending, PROMISER, code="PENDING_TOO_YOUNG")
-    expect_err(c, ADMIN, c.write_off_pending, Q, code="NO_PENDING")
+    expect_err(c, PROMISER, c.write_off_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")
+    expect_err(c, ADMIN, c.write_off_pending, 999, code="EMISSION_NOT_FOUND")
     harness.set_time(harness.now_unix() + WRITEOFF_DELAY)
-    expect_err(c, OUT, c.write_off_pending, PROMISER, code="NOT_PAYEE")
+    expect_err(c, OUT, c.write_off_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="NOT_PAYEE")
+    expect_err(c, ADMIN, c.write_off_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="NOT_PAYEE")
     assert pend(c, PROMISER)["amt"] == str(S)
     conserve(c, excess=-S)
 
@@ -663,12 +694,14 @@ def t33_write_off_effect():
         to_met(c, bid)
         call(c, PROMISER, c.claim_payout)                                            # landed, never confirmed
         harness.set_time(harness.now_unix() + WRITEOFF_DELAY)
-        r = call(c, caller, c.write_off_pending, PROMISER)
-        assert "PENDING_WRITTEN_OFF" in r, r
-        assert pend(c, PROMISER) == {"amt": "0", "since": "0"}
-        assert int(c.tpw) == 0 and int(c.wo) == S and pot(c, PROMISER) == 0          # no re-credit
-        assert ov(c)["written_off"] == str(S)
-        conserve(c)                                                                  # balance == accounted again
+        expect_err(c, caller, c.write_off_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]),
+                   code="EMISSION_IRREVERSIBLE" if caller == PROMISER else "NOT_PAYEE")
+        assert pend(c, PROMISER)["amt"] == str(S)
+        assert int(c.tpw) == S and int(c.wo) == 0 and pot(c, PROMISER) == 0
+        confirm_latest(c, PROMISER)                                      # payee attests receipt
+        assert pend(c, PROMISER) == {"amt": "0", "count": "0", "since": "0"} and int(c.tpw) == 0
+        assert latest_emission(c, PROMISER)["state"] == "CONFIRMED"
+        conserve(c)
 
 # -------------------------------------------------------------- spec test 34
 def t34_ownership_treasury_fixed():
@@ -745,7 +778,7 @@ def t37_branch1_met():
     assert bond(c, bid)["st"] == "SETTLED_MET"
     call(c, PROMISER, c.claim_payout)
     assert int(c.tcw) == 0 and int(c.tpw) == S and harness.TRANSFERS[-1] == (PROMISER, S)
-    call(c, PROMISER, c.confirm_withdrawal)
+    confirm_latest(c, PROMISER)
     assert int(c.tpw) == 0 and int(c.balance) == 0
     o = ov(c)
     assert o["lockw"] == "0" and o["bondw"] == "0" and o["poolw"] == "0" and o["tcw"] == "0" and o["tpw"] == "0"
@@ -773,7 +806,7 @@ def t38_branch2_slash_and_pool_withdrawal():
     assert int(c.poolw) == 15000000000000000 and pot(c, TREASURY) == 5000000000000000
     assert int(c.pool_out) == 5000000000000000
     call(c, TREASURY, c.claim_payout)
-    call(c, TREASURY, c.confirm_withdrawal)
+    confirm_latest(c, TREASURY)
     assert int(c.balance) == 15000000000000000 == int(c.poolw)
     conserve(c)
 
@@ -793,7 +826,7 @@ def t39_branch3_overturn():
     assert bond(c, bid)["outcome"] == "APPEAL_OVERTURNED" and bond(c, bid)["st"] == "SETTLED_MET"
     call(c, PROMISER, c.claim_payout)
     assert harness.TRANSFERS[-1] == (PROMISER, 20200000000000000)
-    call(c, PROMISER, c.confirm_withdrawal)
+    confirm_latest(c, PROMISER)
     assert int(c.balance) == 0
     conserve(c)
 
@@ -861,15 +894,14 @@ def t42_stray_bound():
     call(c, PROMISER, c.claim_payout)                                                 # emission leaves
     assert int(c.balance) >= accounted(c)                                             # stray cushion covers the landing
     harness.set_time(harness.now_unix() + RESTORE_DELAY)
-    r = call(c, PROMISER, c.restore_pending)                                          # landed pot restored out of the stray
-    assert "PENDING_RESTORED" in r, r
-    assert pot(c, PROMISER) == amt
-    call(c, PROMISER, c.claim_payout)                                                 # claimed a second time
-    call(c, PROMISER, c.confirm_withdrawal)
+    expect_err(c, PROMISER, c.restore_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")         # stray cannot fund a second pay
+    assert pot(c, PROMISER) == 0 and pend(c, PROMISER)["amt"] == str(amt)
+    confirm_latest(c, PROMISER)
+    expect_err(c, PROMISER, c.claim_payout, code="NOTHING_CLAIMABLE")
     paid = sum(a for (rcpt, a) in harness.TRANSFERS if rcpt == PROMISER)
-    assert paid == 2 * amt                                                            # double-pay == amt <= X, stray-funded
+    assert paid == amt
     assert int(c.lockw) == 0 and int(c.tcw) == 0 and int(c.tpw) == 0 and int(c.poolw) == 0
-    conserve(c, excess=X - amt)                                                       # no accounted obligation was touched
+    conserve(c, excess=X)                                                             # stray remains untouched excess
 
 # -------------------------------------------------------------- spec test 43
 def t43_state_matrix_1():
@@ -956,8 +988,8 @@ def t48_address_validation_and_case():
     bid = mk(c)
     to_met(c, bid)
     call(c, PROMISER, c.claim_payout)
-    expect_err(c, ADMIN, c.write_off_pending, "not-an-address", code="BAD_ADDRESS")
-    call(c, PROMISER, c.confirm_withdrawal)
+    expect_err(c, ADMIN, c.write_off_pending, 999, code="EMISSION_NOT_FOUND")
+    confirm_latest(c, PROMISER)
     for bad_treasury in ("0x123", "0x" + "0" * 40, "0x" + "g" * 40):
         try:
             fresh(treasury=bad_treasury)
@@ -973,7 +1005,7 @@ def t48_address_validation_and_case():
     assert c.get_claimable(P_MIXED) == str(S)
     call(c, P_MIXED, c.claim_payout)                                                 # pot claimed under the other spelling
     assert harness.TRANSFERS[-1] == (PROMISER, S)
-    call(c, PROMISER, c.confirm_withdrawal)
+    confirm_latest(c, PROMISER)
     call(c, ADMIN, c.transfer_ownership, Q)
     call(c, Q, c.accept_ownership)
     expect_err(c, Q, c.accept_ownership, code="NO_PENDING_ADMIN")                    # pown cleared on acceptance
@@ -993,7 +1025,7 @@ def t49_nonpayable_rejection():
     expect_err(c, PROMISER, c.claim_payout, code="BAD_AMOUNT", value=5)
     expect_err(c, ADMIN, c.withdraw_pool, 1, code="BAD_AMOUNT", value=5)
     call(c, PROMISER, c.claim_payout)
-    call(c, PROMISER, c.confirm_withdrawal)
+    confirm_latest(c, PROMISER)
     assert int(c.lockw) == 0 and int(c.tcw) == 0 and int(c.tpw) == 0
     conserve(c, excess=20)                                                            # 4 stranded 5-wei values
 
@@ -1006,18 +1038,13 @@ def t50_written_off_then_lands():
     call(c, PROMISER, c.claim_payout)
     c.balance += S   # stranded emission: funds never left, balance intact
     harness.set_time(harness.now_unix() + WRITEOFF_DELAY)
-    accounted_before = accounted(c)
-    r = call(c, PROMISER, c.write_off_pending, PROMISER)
-    assert "PENDING_WRITTEN_OFF" in r, r
-    assert int(c.tpw) == 0 and int(c.wo) == S and pot(c, PROMISER) == 0               # no re-credit
-    assert int(c.balance) - accounted(c) == S                                         # extinguished amount sits as excess
+    expect_err(c, PROMISER, c.write_off_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")
+    expect_err(c, ADMIN, c.write_off_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="NOT_PAYEE")
+    assert pend(c, PROMISER)["amt"] == str(S) and int(c.tpw) == S and int(c.wo) == 0
     c.balance -= S   # the stranded emission lands late: the payee is paid
-    o = ov(c)
-    # the balance now sits exactly S below the accounted total the contract
-    # carried while the pending existed — a shortfall bounded by written_off
-    assert int(o["contract_balance_wei"]) == accounted_before - S
-    assert int(o["written_off"]) == S
-    expect_err(c, PROMISER, c.write_off_pending, PROMISER, code="NO_PENDING")
+    confirm_latest(c, PROMISER)
+    assert pend(c, PROMISER) == {"amt": "0", "count": "0", "since": "0"} and int(c.wo) == 0
+    expect_err(c, PROMISER, c.write_off_pending, int(latest_emission(c, PROMISER)["id"]), code="ALREADY_CONFIRMED")
     conserve(c)
 
 # -------------------------------------------------------------- spec test 51
@@ -1032,7 +1059,9 @@ def t51_jury_schema_strictness():
                 {"verdict": "MET", "reason_code": "PROMISE_PROVEN", "extra": 1},      # extra key
                 {"verdict": "MET"}):                                                  # missing key
         harness.PROMPT_FN = raw_stub(raw)
-        expect_err(c, PROMISER, c.assess_bond, bid, code="JURY_MALFORMED")
+        r = call(c, PROMISER, c.assess_bond, bid)
+        assert "JURY_MALFORMED" in r, r
+    assert bond(c, bid)["jury_fails"] == "3"  # recording caps at 3 and bond(c, bid)["st"] == "AWAITING_JUDGMENT"
     harness.PROMPT_FN = raw_stub("```json\n{\"verdict\":\"MET\",\"reason_code\":\"PROMISE_PROVEN\"}\n```")
     r = call(c, PROMISER, c.assess_bond, bid)                                         # fences normalize (control)
     assert "SETTLED_MET" in r, r
@@ -1064,7 +1093,7 @@ def t52_multi_item_partial_failure():
     r = call(c, PROMISER, c.assess_bond, bid)
     assert "EVIDENCE_UNAVAILABLE" in r, r                                             # no partial verdict
     d = bond(c, bid)
-    assert d["cur_fails"] == "1" and d["st"] == "OPEN" and d["verdict"] == ""
+    assert d["cur_fails"] == "1" and d["st"] == "AWAITING_JUDGMENT" and d["verdict"] == ""
     assert int(c.lockw) == S and int(c.tcw) == 0 and int(c.poolw) == 0
     conserve(c)
 
@@ -1111,12 +1140,11 @@ def t54_admin_write_off_no_shortfall():
     c.balance += S   # stranded: raw balance == the accounted total, no shortfall
     assert int(c.balance) == accounted(c)
     harness.set_time(harness.now_unix() + WRITEOFF_DELAY)
-    expect_err(c, ADMIN, c.write_off_pending, PROMISER, code="NO_SHORTFALL")
-    assert pend(c, PROMISER)["amt"] == str(S)                                         # pending and ps untouched
-    r = call(c, PROMISER, c.write_off_pending, PROMISER)                              # payee's own call succeeds
-    assert "PENDING_WRITTEN_OFF" in r, r
-    assert int(c.tpw) == 0 and int(c.wo) == S
-    conserve(c, excess=S)                                                             # extinguished amount sits as excess
+    expect_err(c, ADMIN, c.write_off_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="NOT_PAYEE")
+    assert pend(c, PROMISER)["amt"] == str(S)                                         # pending untouched
+    expect_err(c, PROMISER, c.write_off_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")
+    assert int(c.tpw) == S and int(c.wo) == 0
+    conserve(c)
 
 # -------------------------------------------------------------- spec test 55
 def t55_max_lost_rounds_settlement():
@@ -1196,6 +1224,204 @@ def t57_stale_appeal_forfeited():
     assert rep(c, PROMISER)["missed"] == "1" and pot(c, PROMISER) == 0
     expect_err(c, PROMISER, c.appeal_bond, bid, code="BAD_STATE", value=AB)           # re-appeal barred
     conserve(c, excess=AB)   # the reverted re-appeal payable stays as stray
+
+
+# -------------------------------------------------------------- steward fix 58
+def t58_judgment_timeout_recovery():
+    harness.set_time(T0)
+    c = fresh(judgment_timeout_secs=100)
+    bid = mk(c)
+    file_ok(c, bid)
+    d = bond(c, bid)
+    assert d["st"] == "AWAITING_JUDGMENT" and d["judgment_since"] == str(T0)
+    assert d["judgment_deadline"] == str(T0 + MIN_TERM + FILE_WINDOW + 100)
+    harness.set_time(T0 + MIN_TERM)
+    harness.PROMPT_FN = raw_stub({"verdict": "MAYBE", "reason_code": "PROMISE_PROVEN"})
+    for expected in ("1", "2", "3"):
+        r = call(c, PROMISER, c.assess_bond, bid)
+        assert "JURY_MALFORMED" in r and bond(c, bid)["jury_fails"] == expected, r
+    assert bond(c, bid)["st"] == "AWAITING_JUDGMENT" and int(c.lockw) == S
+    harness.set_time(int(d["judgment_deadline"]) - 1)
+    expect_err(c, OUT, c.recover_stale_bond, bid, code="TOO_EARLY")
+    harness.set_time(int(d["judgment_deadline"]))
+    r = call(c, OUT, c.recover_stale_bond, bid)
+    assert "SETTLED_RECOVERED" in r and "JUDGMENT_TIMEOUT" in r, r
+    d = bond(c, bid)
+    assert d["st"] == "SETTLED_RECOVERED" and d["outcome"] == "JUDGMENT_TIMEOUT"
+    assert d["reason"] == "JUDGMENT_TIMEOUT" and d["settled_at"] == d["judgment_deadline"]
+    assert int(c.lockw) == 0 and int(c.tcw) == S // 2 and pot(c, PROMISER) == S // 2
+    assert int(c.poolw) == S - S // 2 and int(c.pool_in) == S - S // 2
+    assert d["pool_amt"] == str(S - S // 2)
+    rrep = rep(c, PROMISER)
+    assert rrep["active"] == "0" and rrep["kept"] == "0" and rrep["missed"] == "0"
+    assert ov(c)["bonds_recovered"] == "1" and ov(c)["judgment_timeout_secs"] == "100"
+    expect_err(c, OUT, c.recover_stale_bond, bid, code="BAD_STATE")                  # exactly once
+    call(c, PROMISER, c.claim_payout)
+    confirm_latest(c, PROMISER)
+    expect_err(c, PROMISER, c.claim_payout, code="NOTHING_CLAIMABLE")
+    conserve(c)
+
+# -------------------------------------------------------------- steward fix 59
+def t59_judgment_recovery_gates_and_immutable_deadline():
+    harness.set_time(T0)
+    c = fresh(judgment_timeout_secs=100)
+    b_open = mk(c)
+    expect_err(c, OUT, c.recover_stale_bond, b_open, code="BAD_STATE")               # unfiled
+    b_notmet = mk(c)
+    to_notmet(c, b_notmet)
+    expect_err(c, OUT, c.recover_stale_bond, b_notmet, code="BAD_STATE")             # verdict exists
+    call(c, PROMISER, c.appeal_bond, b_notmet, value=AB)
+    expect_err(c, OUT, c.recover_stale_bond, b_notmet, code="BAD_STATE")             # appealed
+    conserve(c)
+    # Evidence-lost re-filing extends file_deadline but never judgment_deadline.
+    harness.set_time(T0)
+    c = fresh(judgment_timeout_secs=100)
+    bid = mk(c)
+    call(c, PROMISER, c.file_evidence, bid, evjson([(EV_URL, sha(EV_BYTES))]), "n")  # dead URL
+    original_deadline = bond(c, bid)["judgment_deadline"]
+    harness.set_time(T0 + MIN_TERM)
+    call(c, PROMISER, c.assess_bond, bid)                                            # evidence failure
+    t1 = int(bond(c, bid)["first_fail_at"])
+    harness.set_time(t1 + LOST_SPAN)
+    call(c, OUT, c.finalize_evidence_lost, bid)
+    d = bond(c, bid)
+    assert d["st"] == "OPEN" and d["judgment_deadline"] == original_deadline
+    assert int(d["file_deadline"]) > int(original_deadline)
+    file_ok(c, bid)                                                                  # re-file in extended window
+    d = bond(c, bid)
+    assert d["st"] == "AWAITING_JUDGMENT" and d["judgment_deadline"] == original_deadline
+    harness.set_time(int(original_deadline))
+    r = call(c, OUT, c.recover_stale_bond, bid)
+    assert "SETTLED_RECOVERED" in r and pot(c, PROMISER) == S, r
+    conserve(c)
+
+# -------------------------------------------------------------- steward fix 60
+def t60_mixed_success_withdrawal_specificity():
+    harness.set_time(T0)
+    c = fresh()
+    b_amt = S // 2
+    b1 = mk(c, promiser=PROMISER, stake=S)
+    to_met(c, b1, PROMISER)
+    b2 = mk(c, promiser=Q, stake=b_amt)
+    to_met(c, b2, Q)
+    call(c, PROMISER, c.claim_payout)                                                # A emission lands
+    call(c, Q, c.claim_payout)
+    c.balance += b_amt                                                               # B emission fails/strands
+    harness.set_time(harness.now_unix() + WRITEOFF_DELAY)
+    expect_err(c, ADMIN, c.write_off_pending, int(latest_emission(c, Q, "EMITTED")["id"]), code="NOT_PAYEE")                   # global shortfall cannot erase B
+    expect_err(c, Q, c.write_off_pending, int(latest_emission(c, Q, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")
+    expect_err(c, PROMISER, c.restore_pending, int(latest_emission(c, PROMISER, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")         # A cannot be paid twice
+    expect_err(c, Q, c.restore_pending, int(latest_emission(c, Q, "EMITTED")["id"]), code="EMISSION_IRREVERSIBLE")
+    assert pend(c, PROMISER)["amt"] == str(S) and pend(c, Q)["amt"] == str(b_amt)
+    assert pot(c, PROMISER) == 0 and pot(c, Q) == 0 and int(c.wo) == 0
+    a_id = int(latest_emission(c, PROMISER, "EMITTED")["id"])
+    b_old_id = int(latest_emission(c, Q, "EMITTED")["id"])
+    call(c, PROMISER, c.confirm_withdrawal, a_id)                                    # closes A only
+    assert pend(c, PROMISER) == {"amt": "0", "count": "0", "since": "0"}
+    assert pend(c, Q)["amt"] == str(b_amt)                                           # B unpaid claim preserved
+    assert json.loads(c.get_emission(a_id))["state"] == "CONFIRMED"
+    assert json.loads(c.get_emission(b_old_id))["state"] == "EMITTED"
+    expect_err(c, PROMISER, c.claim_payout, code="NOTHING_CLAIMABLE")
+    # B earns newer claimable funds while the old stranded emission stands:
+    # the queue lets B claim them as a separate emission.
+    b3 = mk(c, promiser=Q, stake=b_amt)
+    to_met(c, b3, Q)
+    b_new_id = claim_id(c, Q)
+    assert b_new_id > b_old_id
+    assert pend(c, Q)["amt"] == str(2 * b_amt) and pend(c, Q)["count"] == "2"
+    expect_err(c, ADMIN, c.write_off_pending, b_old_id, code="NOT_PAYEE")
+    expect_err(c, Q, c.restore_pending, b_old_id, code="EMISSION_IRREVERSIBLE")
+    call(c, Q, c.confirm_withdrawal, b_old_id)                                       # closes old only
+    assert pend(c, Q)["amt"] == str(b_amt) and pend(c, Q)["count"] == "1"
+    assert json.loads(c.get_emission(b_old_id))["state"] == "CONFIRMED"
+    assert json.loads(c.get_emission(b_new_id))["state"] == "EMITTED"
+    assert sum(a for (rcpt, a) in harness.TRANSFERS if rcpt == PROMISER) == S
+    conserve(c)
+
+# -------------------------------------------------------------- twin timing 61
+def t61_constructor_timing_config():
+    harness.set_time(T0)
+    c = fresh(judgment_timeout_secs=60, min_term_secs=60, file_window_secs=120)
+    assert ov(c)["min_term_secs"] == "60" and ov(c)["file_window_secs"] == "120"
+    expect_err(c, PROMISER, c.create_bond, STMT, REQS, T0 + 59, code="BAD_DEADLINE", value=S)
+    bid = mk(c, term=90)
+    d = bond(c, bid)
+    assert d["file_deadline"] == str(T0 + 210)
+    file_ok(c, bid)
+    d = bond(c, bid)
+    assert d["st"] == "AWAITING_JUDGMENT" and d["judgment_deadline"] == str(T0 + 270)
+    expect_err(c, OUT, c.recover_stale_bond, bid, code="TOO_EARLY")
+    harness.set_time(T0 + 270)
+    r = call(c, OUT, c.recover_stale_bond, bid)
+    assert "SETTLED_RECOVERED" in r and pot(c, PROMISER) == S, r
+    # Production defaults remain unchanged when optional args are omitted.
+    harness.set_time(T0)
+    c = fresh()
+    assert ov(c)["min_term_secs"] == str(MIN_TERM)
+    assert ov(c)["file_window_secs"] == str(FILE_WINDOW)
+    assert ov(c)["judgment_timeout_secs"] == "2592000"
+    conserve(c)
+
+# -------------------------------------------------------------- round-2 62
+def t62_stall_settlement_bounds():
+    # Clean stall: fewer than three malformed results -> full refund.
+    harness.set_time(T0)
+    c = fresh(judgment_timeout_secs=100)
+    bid = mk(c, stake=S + 1)
+    file_ok(c, bid)
+    harness.set_time(T0 + MIN_TERM)
+    harness.PROMPT_FN = raw_stub({"verdict": "MAYBE", "reason_code": "PROMISE_PROVEN"})
+    for expected in ("1", "2"):
+        r = call(c, PROMISER, c.assess_bond, bid)
+        assert "JURY_MALFORMED" in r and bond(c, bid)["jury_fails"] == expected, r
+    harness.set_time(int(bond(c, bid)["judgment_deadline"]))
+    r = call(c, OUT, c.recover_stale_bond, bid)
+    assert "SETTLED_RECOVERED" in r and pot(c, PROMISER) == S + 1, r
+    assert int(c.poolw) == 0 and bond(c, bid)["pool_amt"] == "0"
+    assert rep(c, PROMISER)["active"] == "0" and rep(c, PROMISER)["kept"] == "0"
+    assert rep(c, PROMISER)["missed"] == "0"
+    conserve(c)
+    # At the cap, recording stays capped and odd stakes split floor/ceil.
+    harness.set_time(T0)
+    c = fresh(judgment_timeout_secs=100)
+    bid = mk(c, stake=S + 1)
+    file_ok(c, bid)
+    harness.set_time(T0 + MIN_TERM)
+    harness.PROMPT_FN = raw_stub({"verdict": "MAYBE", "reason_code": "PROMISE_PROVEN"})
+    for _ in range(5):
+        r = call(c, PROMISER, c.assess_bond, bid)
+        assert "JURY_MALFORMED" in r, r
+    assert bond(c, bid)["jury_fails"] == "3"
+    harness.set_time(int(bond(c, bid)["judgment_deadline"]))
+    r = call(c, OUT, c.recover_stale_bond, bid)
+    assert pot(c, PROMISER) == (S + 1) // 2, r
+    assert int(c.poolw) == (S + 1) - (S + 1) // 2
+    assert bond(c, bid)["pool_amt"] == str((S + 1) - (S + 1) // 2)
+    assert rep(c, PROMISER)["active"] == "0" and rep(c, PROMISER)["kept"] == "0"
+    assert rep(c, PROMISER)["missed"] == "0"
+    conserve(c)
+
+# -------------------------------------------------------------- round-2 63
+def t63_emission_views_and_gates():
+    harness.set_time(T0)
+    c = fresh()
+    bid = mk(c)
+    to_met(c, bid)
+    eid = claim_id(c, PROMISER)
+    rec = json.loads(c.get_emission(eid))
+    assert rec == {"id": str(eid), "payee": PROMISER, "amt": str(S),
+                   "since": str(harness.now_unix()), "state": "EMITTED"}, rec
+    assert emissions(c, PROMISER) == [rec] and emissions(c, Q) == []
+    assert ov(c)["next_emission"] == str(eid + 1)
+    expect_err(c, Q, c.confirm_withdrawal, eid, code="NOT_PAYEE")
+    expect_err(c, Q, c.restore_pending, eid, code="NOT_PAYEE")
+    expect_err(c, ADMIN, c.write_off_pending, eid, code="NOT_PAYEE")
+    call(c, PROMISER, c.confirm_withdrawal, eid)
+    expect_err(c, PROMISER, c.confirm_withdrawal, eid, code="ALREADY_CONFIRMED")
+    expect_err(c, PROMISER, c.restore_pending, eid, code="ALREADY_CONFIRMED")
+    expect_err(c, PROMISER, c.write_off_pending, eid, code="ALREADY_CONFIRMED")
+    conserve(c)
+
 
 ALL = [v for k, v in sorted(list(globals().items())) if k.startswith("t") and k[1:3].isdigit()]
 for fn in ALL:

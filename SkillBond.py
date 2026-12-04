@@ -1,5 +1,5 @@
-# v0.3.0
-# { "Depends": "py-genlayer:babwp9t37jw9g4j2bccgn14g6x7x9s1f7dsmh7emvz735pz4zxa0" }
+# v0.4.0
+# { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 import genlayer as gl
 from genlayer.storage import TreeMap
 from genlayer.types import Address, u256, bigint
@@ -16,19 +16,28 @@ jl = json.loads
 # MET / NOT_MET against the promiser's own words. MET returns the stake in full
 # (no fee) and raises the public kept counter; NOT_MET slashes the stake to a
 # community pool whose only destination is the deploy-fixed treasury. One blind
-# appeal re-judges the identical committed inputs. Withdrawals use the house
-# pull pattern: one pending per payee (PENDING_EXISTS), age + full-backing
-# gates on restore, and a shortfall-gated admin write-off.
+# appeal re-judges the identical committed inputs. A filed bond enters
+# AWAITING_JUDGMENT; if no verdict settles by its fixed judgment deadline,
+# anyone can settle it neutrally: full stake back to the promiser when fewer
+# than three malformed jury results were recorded, otherwise half back and
+# half to the pool (bounded stall settlement; malformed recording caps at 3).
+# Withdrawals use a per-emission queue: every claim creates its own emission
+# record, so a stranded emission never blocks later claimable funds. An
+# emitted transfer is irreversible in contract accounting: restore/write-off
+# never re-credit or erase a specific emission, and only that emission's
+# payee can confirm/close that emission.
 MIN_STAKE = 1000000000000000
 APPEAL_BOND = 100000000000000
-MIN_TERM = 86400
+DEF_MIN_TERM = 86400
 MAX_TERM = 31536000
-FILE_WINDOW = 259200
+DEF_FILE_WINDOW = 259200
 APPEAL_WIN = 86400
 LOST_SPAN = 259200
 MAX_LOST_ROUNDS = 2
 RE_FILE_SPAN = 259200
 STALE_APPEAL_SPAN = 604800
+DEF_JUDGMENT_TIMEOUT = 2592000
+MAX_JURY_FAILS = 3
 RESTORE_DELAY = 86400
 WRITEOFF_DELAY = 604800
 EV_TEXT_LEN = 6000
@@ -218,14 +227,32 @@ class SkillBond(gl.contract.Contract):
   total_slashed: bigint
   bonds_met: bigint
   bonds_slashed: bigint
+  bonds_recovered: bigint
+  next_emission: bigint
+  judge_timeout: bigint
+  min_term: bigint
+  file_window: bigint
   bonds: TreeMap[str, str]
   reps: TreeMap[str, str]
   claimable: TreeMap[str, str]
   pendings: TreeMap[str, str]
   pstamps: TreeMap[str, str]
-  def __init__(self, treasury: str):
+  emissions: TreeMap[str, str]
+  def __init__(self, treasury: str, judgment_timeout_secs: bigint = DEF_JUDGMENT_TIMEOUT,
+               min_term_secs: bigint = DEF_MIN_TERM, file_window_secs: bigint = DEF_FILE_WINDOW):
     t = str(treasury).strip().lower()
     if not _valid_addr(t): raise _UE("BAD_ADDRESS")
+    try:
+      judge_timeout = int(judgment_timeout_secs)
+      min_term = int(min_term_secs)
+      file_window = int(file_window_secs)
+    except Exception:
+      raise _UE("BAD_CONFIG")
+    if judge_timeout <= 0 or min_term <= 0 or min_term > MAX_TERM or file_window <= 0:
+      raise _UE("BAD_CONFIG")
+    self.judge_timeout = judge_timeout
+    self.min_term = min_term
+    self.file_window = file_window
     self.treasury = t
     self.own = str(gl.message.sender_address).lower()
     self.pown = ""
@@ -241,6 +268,8 @@ class SkillBond(gl.contract.Contract):
     self.total_slashed = 0
     self.bonds_met = 0
     self.bonds_slashed = 0
+    self.bonds_recovered = 0
+    self.next_emission = 1
   def _sender(self):
     return str(gl.message.sender_address).lower()
   def _now(self):
@@ -271,6 +300,35 @@ class SkillBond(gl.contract.Contract):
     return int(self.pendings[addr]) if addr in self.pendings else 0
   def _psince(self, addr):
     return int(self.pstamps[addr]) if addr in self.pstamps else None
+  def _emission(self, emission_id):
+    try:
+      eid = str(int(emission_id))
+    except Exception:
+      raise _UE("EMISSION_NOT_FOUND")
+    if eid not in self.emissions: raise _UE("EMISSION_NOT_FOUND")
+    return eid, jl(self.emissions[eid])
+  def _save_emission(self, eid, rec):
+    self.emissions[str(int(eid))] = jd(rec)
+  def _pending_summary(self, addr):
+    amt = 0
+    count = 0
+    since = 0
+    for i in range(1, int(self.next_emission)):
+      rec = jl(self.emissions[str(i)])
+      if rec["payee"] == addr and rec["state"] == "EMITTED":
+        amt += int(rec["amt"])
+        count += 1
+        if since == 0 or int(rec["since"]) < since: since = int(rec["since"])
+    return amt, count, since
+  def _record_jury_fail(self, bid, d, now):
+    # Recording caps at MAX_JURY_FAILS: the count is a bounded settlement
+    # signal, not an unbounded counter a stalled bond can keep inflating.
+    fails = min(MAX_JURY_FAILS, int(d.get("jury_fails", "0")) + 1)
+    d["jury_fails"] = str(fails)
+    if int(d.get("first_jury_fail_at", "0")) == 0: d["first_jury_fail_at"] = str(now)
+    d["last_jury_fail_at"] = str(now)
+    self._save_b(bid, d)
+    return fails
   def _credit(self, addr, amount):
     if amount > 0:
       self.claimable[addr] = str(self._pot(addr) + amount)
@@ -363,18 +421,20 @@ class SkillBond(gl.contract.Contract):
       dl = int(deadline)
     except Exception:
       raise _UE("BAD_DEADLINE")
-    if dl < now + MIN_TERM or dl > now + MAX_TERM: raise _UE("BAD_DEADLINE")
+    if dl < now + int(self.min_term) or dl > now + MAX_TERM: raise _UE("BAD_DEADLINE")
     value = int(gl.message.value)
     if value < MIN_STAKE: raise _UE("BAD_AMOUNT")
     bid = int(self.nb)
     self.nb = bid + 1
     s = self._sender()
     d = {"promiser": s, "statement": statement, "reqs": requirements, "stake": str(value),
-         "created": str(now), "deadline": str(dl), "file_deadline": str(dl + FILE_WINDOW),
+         "created": str(now), "deadline": str(dl), "file_deadline": str(dl + int(self.file_window)),
          "ev": [], "ev_note": "", "ev_filed": False, "st": "OPEN", "verdict": "", "reason": "",
          "assessed_at": "0", "cur_fails": "0", "first_fail_at": "0", "lost_rounds": "0",
          "appeal_deadline": "0", "appealed_at": "0", "abond": "0", "appeal_verdict": "",
          "appeal_reason": "", "appeal_fails": "0", "appeal_first_fail_at": "0", "outcome": "",
+         "judgment_since": "0", "judgment_deadline": "0", "jury_fails": "0",
+         "first_jury_fail_at": "0", "last_jury_fail_at": "0",
          "pool_amt": "0", "settled_at": "0"}
     self._save_b(bid, d)
     self.lockw += value
@@ -389,21 +449,29 @@ class SkillBond(gl.contract.Contract):
     self._novalue()
     bid, d = self._load(bond_id)
     if self._sender() != d["promiser"]: raise _UE("NOT_PROMISER")
-    if d["st"] != "OPEN": raise _UE("BAD_STATE")
-    if self._now() > int(d["file_deadline"]): raise _UE("FILING_CLOSED")
+    if d["st"] not in ("OPEN", "AWAITING_JUDGMENT"): raise _UE("BAD_STATE")
+    now = self._now()
+    if now > int(d["file_deadline"]): raise _UE("FILING_CLOSED")
     ev = self._evlist(evidence_json)
     if not _note_ok(note): raise _UE("BAD_EVIDENCE")
     d["ev"] = ev
     d["ev_note"] = note
     d["ev_filed"] = True
     d["cur_fails"] = "0"
+    d["st"] = "AWAITING_JUDGMENT"
+    if int(d.get("judgment_since", "0")) == 0:
+      d["judgment_since"] = str(now)
+      # Fixed at first filing from the then-current filing close. Re-filing
+      # and evidence-lost extensions never move this recovery deadline.
+      d["judgment_deadline"] = str(int(d["file_deadline"]) + int(self.judge_timeout))
     self._save_b(bid, d)
     return f"EVIDENCE_FILED: #{bid} {len(ev)} item(s)."
   @gl.public.write
   def assess_bond(self, bond_id: bigint) -> str:
     self._novalue()
     bid, d = self._load(bond_id)
-    if d["st"] != "OPEN": raise _UE("BAD_STATE")
+    if d["st"] == "OPEN" and not d["ev_filed"]: raise _UE("NO_EVIDENCE")
+    if d["st"] != "AWAITING_JUDGMENT": raise _UE("BAD_STATE")
     if not d["ev_filed"]: raise _UE("NO_EVIDENCE")
     now = self._now()
     if self._sender() == d["promiser"]:
@@ -411,14 +479,19 @@ class SkillBond(gl.contract.Contract):
     elif now <= int(d["file_deadline"]):
       raise _UE("TOO_EARLY")
     agreed = self._jury(d)
-    if agreed == "JURY_MALFORMED": raise _UE("JURY_MALFORMED")
+    if agreed == "JURY_MALFORMED":
+      # Return a status instead of raising so the recorded failure persists.
+      fails = self._record_jury_fail(bid, d, now)
+      return f"JURY_MALFORMED: #{bid} failure {fails} recorded; retry or recover after the judgment deadline."
     if agreed == "EVIDENCE_UNAVAILABLE":
       d["cur_fails"] = str(int(d["cur_fails"]) + 1)
       if int(d["first_fail_at"]) == 0: d["first_fail_at"] = str(now)
       self._save_b(bid, d)
       return f"EVIDENCE_UNAVAILABLE: #{bid} failure {d['cur_fails']} recorded; re-file or retry."
     v = _vnorm(jl(agreed))
-    if v is None: raise _UE("JURY_MALFORMED")
+    if v is None:
+      fails = self._record_jury_fail(bid, d, now)
+      return f"JURY_MALFORMED: #{bid} failure {fails} recorded; retry or recover after the judgment deadline."
     d["verdict"], d["reason"], d["assessed_at"] = v["verdict"], v["reason_code"], str(now)
     stake = int(d["stake"])
     if v["verdict"] == "MET":
@@ -523,7 +596,7 @@ class SkillBond(gl.contract.Contract):
   def finalize_evidence_lost(self, bond_id: bigint) -> str:
     self._novalue()
     bid, d = self._load(bond_id)
-    if d["st"] != "OPEN": raise _UE("BAD_STATE")
+    if d["st"] != "AWAITING_JUDGMENT": raise _UE("BAD_STATE")
     if int(d["cur_fails"]) < 1: raise _UE("BAD_STATE")
     now = self._now()
     if now < int(d["first_fail_at"]) + LOST_SPAN: raise _UE("TOO_EARLY")
@@ -540,8 +613,45 @@ class SkillBond(gl.contract.Contract):
     d["cur_fails"] = "0"
     d["first_fail_at"] = "0"
     d["file_deadline"] = str(now + RE_FILE_SPAN)
+    d["st"] = "OPEN"
     self._save_b(bid, d)
     return f"EVIDENCE_LOST: #{bid} round {rounds}; fresh filing window open."
+  @gl.public.write
+  def recover_stale_bond(self, bond_id: bigint) -> str:
+    self._novalue()
+    bid, d = self._load(bond_id)
+    if d["st"] != "AWAITING_JUDGMENT": raise _UE("BAD_STATE")
+    now = self._now()
+    judgment_deadline = int(d.get("judgment_deadline", "0"))
+    if judgment_deadline <= 0: raise _UE("BAD_STATE")
+    if now < judgment_deadline: raise _UE("TOO_EARLY")
+    stake = int(d["stake"])
+    jury_fails = int(d.get("jury_fails", "0"))
+    # Bounded stall settlement: a clean stall (fewer than three recorded
+    # malformed results) refunds in full. At the malformed cap the stake
+    # splits half to the promiser and half to the pool, so repeatedly
+    # stalling judgment cannot be a full-refund exit. Reputation stays
+    # neutral either way: neither kept nor missed increments.
+    refund = stake if jury_fails < MAX_JURY_FAILS else stake // 2
+    pool_amt = stake - refund
+    self.lockw -= stake
+    self._credit(d["promiser"], refund)
+    if pool_amt > 0:
+      self.poolw += pool_amt
+      self.pool_in += pool_amt
+    d["pool_amt"] = str(pool_amt)
+    r = self._rep(d["promiser"])
+    r["active"] = str(int(r["active"]) - 1)
+    self._save_rep(d["promiser"], r)
+    self.bonds_recovered += 1
+    d["st"] = "SETTLED_RECOVERED"
+    d["outcome"] = "JUDGMENT_TIMEOUT"
+    d["reason"] = "JUDGMENT_TIMEOUT"
+    d["settled_at"] = str(now)
+    self._save_b(bid, d)
+    if pool_amt > 0:
+      return f"SETTLED_RECOVERED: #{bid} JUDGMENT_TIMEOUT; {refund} wei claimable, {pool_amt} wei to the pool."
+    return f"SETTLED_RECOVERED: #{bid} JUDGMENT_TIMEOUT; stake claimable in full."
   @gl.public.write
   def resolve_stale_appeal(self, bond_id: bigint) -> str:
     self._novalue()
@@ -593,57 +703,59 @@ class SkillBond(gl.contract.Contract):
     s = self._sender()
     amt = self._pot(s)
     if amt <= 0: raise _UE("NOTHING_CLAIMABLE")
-    if self._pend(s) > 0: raise _UE("PENDING_EXISTS")
+    # Per-emission queue: a prior EMITTED record never blocks claiming newer
+    # claimable funds. Each claim drains the current pot into exactly one
+    # new emission; tpw is the sum of all EMITTED emissions.
+    eid = int(self.next_emission)
+    self.next_emission = eid + 1
+    since = self._now()
     self.claimable[s] = "0"
     self.tcw -= amt
     self.tpw += amt
-    self.pendings[s] = str(amt)
-    self.pstamps[s] = str(self._now())
+    self.pendings[s] = str(self._pend(s) + amt)
+    if self._psince(s) is None: self.pstamps[s] = str(since)
+    rec = {"id": str(eid), "payee": s, "amt": str(amt), "since": str(since),
+           "state": "EMITTED"}
+    self._save_emission(eid, rec)
     self._pay(s, amt)
-    return f"WITHDRAWAL_PENDING: {amt} wei to {s}."
+    return jd(rec)
   @gl.public.write
-  def confirm_withdrawal(self) -> str:
+  def confirm_withdrawal(self, emission_id: bigint) -> str:
     self._novalue()
-    s = self._sender()
-    amt = self._pend(s)
-    if amt <= 0: raise _UE("NO_PENDING")
-    self.pendings[s] = "0"
+    eid, rec = self._emission(emission_id)
+    if self._sender() != rec["payee"]: raise _UE("NOT_PAYEE")
+    if rec["state"] != "EMITTED": raise _UE("ALREADY_CONFIRMED")
+    amt = int(rec["amt"])
+    rec["state"] = "CONFIRMED"
+    rec["confirmed_at"] = str(self._now())
+    self._save_emission(eid, rec)
     self.tpw -= amt
-    self.pstamps.pop(s, None)
-    return f"WITHDRAWAL_CONFIRMED: {amt} wei to {s}."
+    remaining, _count, since = self._pending_summary(rec["payee"])
+    self.pendings[rec["payee"]] = str(remaining)
+    if remaining > 0:
+      self.pstamps[rec["payee"]] = str(since)
+    elif rec["payee"] in self.pstamps:
+      self.pstamps.pop(rec["payee"], None)
+    return f"WITHDRAWAL_CONFIRMED: emission {eid} {amt} wei to {rec['payee']}."
   @gl.public.write
-  def restore_pending(self) -> str:
+  def restore_pending(self, emission_id: bigint) -> str:
     self._novalue()
-    s = self._sender()
-    amt = self._pend(s)
-    if amt <= 0: raise _UE("NO_PENDING")
-    since = self._psince(s)
-    now = self._now()
-    if now - (since if since is not None else now) < RESTORE_DELAY: raise _UE("PENDING_TOO_YOUNG")
-    if int(self.balance) < self._accounted(): raise _UE("INSUFFICIENT_BACKING")
-    self.pendings[s] = "0"
-    self.tpw -= amt
-    self._credit(s, amt)
-    self.pstamps.pop(s, None)
-    return f"PENDING_RESTORED: {amt} wei claimable again for {s}."
+    _eid, rec = self._emission(emission_id)
+    if self._sender() != rec["payee"]: raise _UE("NOT_PAYEE")
+    if rec["state"] != "EMITTED": raise _UE("ALREADY_CONFIRMED")
+    # The contract cannot observe whether this specific EVM transfer landed.
+    # Re-crediting from aggregate balance could pay the same emission twice,
+    # so an emitted record is never restored to claimable.
+    raise _UE("EMISSION_IRREVERSIBLE")
   @gl.public.write
-  def write_off_pending(self, payee: str) -> str:
+  def write_off_pending(self, emission_id: bigint) -> str:
     self._novalue()
-    p = str(payee).strip().lower()
-    if not _valid_addr(p): raise _UE("BAD_ADDRESS")
-    amt = self._pend(p)
-    if amt <= 0: raise _UE("NO_PENDING")
-    s = self._sender()
-    if s != p and s != self.own: raise _UE("NOT_PAYEE")
-    since = self._psince(p)
-    now = self._now()
-    if now - (since if since is not None else now) < WRITEOFF_DELAY: raise _UE("PENDING_TOO_YOUNG")
-    if s == self.own and s != p and int(self.balance) >= self._accounted(): raise _UE("NO_SHORTFALL")
-    self.pendings[p] = "0"
-    self.tpw -= amt
-    self.wo += amt
-    self.pstamps.pop(p, None)
-    return f"PENDING_WRITTEN_OFF: {amt} wei for {p}."
+    _eid, rec = self._emission(emission_id)
+    if self._sender() != rec["payee"]: raise _UE("NOT_PAYEE")
+    if rec["state"] != "EMITTED": raise _UE("ALREADY_CONFIRMED")
+    # Only the payee's confirm_withdrawal(emission_id) attests that this
+    # specific transfer landed and closes it. Write-off never erases it.
+    raise _UE("EMISSION_IRREVERSIBLE")
   @gl.public.write
   def transfer_ownership(self, new_owner: str) -> str:
     self._novalue()
@@ -672,8 +784,20 @@ class SkillBond(gl.contract.Contract):
   @gl.public.view
   def get_pending(self, address: str) -> str:
     a = str(address).strip().lower()
-    since = self._psince(a)
-    return jd({"amt": str(self._pend(a)), "since": str(since) if since is not None else "0"})
+    amt, count, since = self._pending_summary(a)
+    return jd({"amt": str(amt), "count": str(count), "since": str(since)})
+  @gl.public.view
+  def get_emission(self, emission_id: bigint) -> str:
+    _eid, rec = self._emission(emission_id)
+    return jd(rec)
+  @gl.public.view
+  def list_emissions(self, address: str) -> str:
+    a = str(address).strip().lower()
+    out = []
+    for i in range(1, int(self.next_emission)):
+      rec = jl(self.emissions[str(i)])
+      if rec["payee"] == a: out.append(rec)
+    return jd(out)
   @gl.public.view
   def get_pool(self) -> str:
     return jd({"pool_wei": str(self.poolw), "pool_in": str(self.pool_in),
@@ -683,6 +807,10 @@ class SkillBond(gl.contract.Contract):
   def get_overview(self) -> str:
     return jd({"owner": self.own, "treasury": self.treasury, "nbond": str(int(self.nb) - 1),
                "bonds_met": str(self.bonds_met), "bonds_slashed": str(self.bonds_slashed),
+               "bonds_recovered": str(self.bonds_recovered),
+               "next_emission": str(self.next_emission),
+               "judgment_timeout_secs": str(self.judge_timeout),
+               "min_term_secs": str(self.min_term), "file_window_secs": str(self.file_window),
                "lockw": str(self.lockw), "bondw": str(self.bondw), "poolw": str(self.poolw),
                "tcw": str(self.tcw), "tpw": str(self.tpw), "written_off": str(self.wo),
                "contract_balance_wei": str(int(self.balance))})

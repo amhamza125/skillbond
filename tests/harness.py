@@ -90,7 +90,7 @@ sys.modules["genlayer"] = gl
 sys.modules["genlayer.storage"] = storage
 sys.modules["genlayer.types"] = gtypes
 
-SRC = open("/home/hatch/workspace/skillbond/SkillBond.py").read()
+SRC = open("/home/hatch/workspace/steward-fix-dec4/skillbond/SkillBond.py").read()
 ns = {}
 exec(compile(SRC, "SkillBond.py", "exec"), ns)
 SkillBond = ns["SkillBond"]
@@ -111,14 +111,15 @@ def now_unix():
     s = CLOCK["iso"]
     return _cal.timegm((int(s[0:4]), int(s[5:7]), int(s[8:10]), int(s[11:13]), int(s[14:16]), int(s[17:19])))
 
-def fresh(balance=0, treasury=TREASURY):
+def fresh(balance=0, treasury=TREASURY, judgment_timeout_secs=2592000,
+          min_term_secs=86400, file_window_secs=259200):
     gl.message.sender_address = A
     TRANSFERS.clear()
     WEB.clear()
     globals()["PROMPT_FN"] = None
     c = SkillBond.__new__(SkillBond)
-    c.bonds = TreeMap(); c.reps = TreeMap(); c.claimable = TreeMap(); c.pendings = TreeMap(); c.pstamps = TreeMap()
-    SkillBond.__init__(c, treasury)
+    c.bonds = TreeMap(); c.reps = TreeMap(); c.claimable = TreeMap(); c.pendings = TreeMap(); c.pstamps = TreeMap(); c.emissions = TreeMap()
+    SkillBond.__init__(c, treasury, judgment_timeout_secs, min_term_secs, file_window_secs)
     c.balance = balance
     return c
 
@@ -146,9 +147,10 @@ def _snap(c):
             json.dumps({k: v for k, v in c.claimable.items()}, sort_keys=True),
             json.dumps({k: v for k, v in c.pendings.items()}, sort_keys=True),
             json.dumps({k: v for k, v in c.pstamps.items()}, sort_keys=True),
+            json.dumps({k: v for k, v in c.emissions.items()}, sort_keys=True),
             c.own, c.pown, int(c.nb), int(c.lockw), int(c.bondw), int(c.poolw),
             int(c.tcw), int(c.tpw), int(c.wo), int(c.pool_in), int(c.pool_out),
-            int(c.total_slashed), int(c.bonds_met), int(c.bonds_slashed),
+            int(c.total_slashed), int(c.bonds_met), int(c.bonds_slashed), int(c.bonds_recovered), int(c.next_emission), int(c.judge_timeout),
             len(TRANSFERS))
 
 def expect_err(c, sender, fn, *args, code, value=0):
